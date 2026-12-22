@@ -97,8 +97,7 @@ def render_home() -> None:
         )
 
     st.caption(
-        "Catatan tahap: T1 aktif (unggah dan validasi Excel penilaian). "
-        "Pengaturan indeks penilaian menyusul di T2, unggah ZIP submission di T3."
+        "Gunakan menu di sidebar untuk berpindah antara Setup, Submission, Penilaian, Kemiripan, dan Rekap & Ekspor."
     )
 
 
@@ -118,6 +117,10 @@ def main() -> None:
     pages = [
         st.Page(render_home, title="Beranda", default=True),
         st.Page("pages/1_Setup.py", title="1. Setup"),
+        st.Page("pages/2_Submission.py", title="2. Submission"),
+        st.Page("pages/3_Penilaian.py", title="3. Penilaian"),
+        st.Page("pages/4_Kemiripan.py", title="4. Kemiripan"),
+        st.Page("pages/5_Rekap_Ekspor.py", title="5. Rekap & Ekspor"),
     ]
     nav = st.navigation(pages)
     nav.run()

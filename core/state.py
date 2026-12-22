@@ -27,6 +27,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "submissions": {},
     "scores": {},
     "similarity_results": {},
+    "similarity_labels": {},
 }
 
 
@@ -103,6 +104,7 @@ _SESSION_KEYS = (
     "submissions",
     "scores",
     "similarity_results",
+    "similarity_labels",
 )
 
 

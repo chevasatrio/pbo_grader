@@ -1,0 +1,503 @@
+"""Halaman 3 Penilaian: pemeriksaan submission, form nilai, dan tabel cepat (T4 & T7)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+from core.checks import (
+    check_submission_completeness,
+    compile_java_syntax_only,
+    is_javac_available,
+)
+from core.matching import get_active_submissions_by_nim
+from core.report_text import extract_report_text, read_text_file_safe
+from core.rubric import (
+    DEFAULT_PRAKTIKUM_LIST,
+    Rubric,
+    RubricValidationError,
+    compute_late_days,
+    compute_praktikum_score,
+    default_rubric,
+    compute_late_penalty_fraction,
+    round_score,
+    validate_components,
+)
+
+_EXT_TO_LANG = {
+    ".java": "java",
+    ".jsp": "html",
+    ".html": "html",
+    ".sql": "sql",
+    ".md": "markdown",
+}
+
+
+def _get_rubric() -> Rubric:
+    kelas = st.session_state.get("kelas") or "SS1DS-04-REG-01"
+    praktikum_list = st.session_state.get("praktikum_list") or DEFAULT_PRAKTIKUM_LIST
+    raw = st.session_state.get("rubric")
+    if isinstance(raw, dict):
+        try:
+            return Rubric.from_dict(raw)
+        except RubricValidationError:
+            pass
+    rubric = default_rubric(kelas=kelas, praktikum_list=praktikum_list)
+    st.session_state["rubric"] = rubric.to_dict()
+    return rubric
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _flagged_nims_for_praktikum(p_key: str) -> set[str]:
+    flagged: set[str] = set()
+    labels_map = (st.session_state.get("similarity_labels") or {}).get(p_key) or {}
+    sim_res = (st.session_state.get("similarity_results") or {}).get(p_key) or {}
+    pairs = sim_res.get("pairs") or []
+
+    for pair in pairs:
+        pk = pair.get("pair_key", "")
+        lbl = (labels_map.get(pk) or {}).get("label") or pair.get("label", "")
+        status_ambang = pair.get("status_ambang", "")
+        if lbl in ("Perlu ditindaklanjuti", "Terbukti") or (
+            lbl == "Belum ditinjau" and status_ambang in ("Perlu ditinjau", "Sangat mirip")
+        ):
+            flagged.add(str(pair["nim_a"]))
+            flagged.add(str(pair["nim_b"]))
+    return flagged
+
+
+def _student_status(
+    nim: str,
+    p_key: str,
+    active_subs: dict[str, dict[str, Any]],
+    scores_store: dict[str, dict[str, Any]],
+    flagged_nims: set[str],
+) -> str:
+    if nim in flagged_nims:
+        return "Perlu ditinjau"
+    per_nim = scores_store.get(nim) or {}
+    if p_key in per_nim:
+        return "Sudah dinilai"
+    if nim not in active_subs:
+        return "Tidak mengumpulkan"
+    return "Belum dinilai"
+
+
+def _render_batch_tab(
+    roster: list[dict[str, Any]],
+    p_key: str,
+    selected_p: int,
+    active_subs: dict[str, dict[str, Any]],
+    rubric: Rubric,
+    scores_store: dict[str, dict[str, Any]],
+    flagged_nims: set[str],
+) -> None:
+    """Tabel penilaian cepat menggunakan st.data_editor (FR-45)."""
+    comps = rubric.get_components(selected_p)
+    comp_errors = validate_components(comps, label=f"Praktikum {selected_p}")
+    can_compute = len(comp_errors) == 0
+
+    if not can_compute:
+        st.error(
+            "Perhitungan skor dinonaktifkan karena total bobot komponen bukan 100.\n- "
+            + "\n- ".join(comp_errors)
+        )
+
+    rows = []
+    init_scores = st.session_state.get("initial_scores") or {}
+    for s in roster:
+        nim = str(s.get("nim", ""))
+        nama = str(s.get("nama", ""))
+        rec = (scores_store.get(nim) or {}).get(p_key)
+        nilai_komp = rec.get("nilai_komponen", {}) if isinstance(rec, dict) else {}
+        hari_telat = int(rec.get("hari_terlambat", 0)) if isinstance(rec, dict) else 0
+        penyesuaian_pct = float(rec.get("penyesuaian_persen", 0.0)) if isinstance(rec, dict) else 0.0
+        catatan = str(rec.get("catatan", "")) if isinstance(rec, dict) else ""
+        status = _student_status(nim, p_key, active_subs, scores_store, flagged_nims)
+        init_val = (init_scores.get(nim) or {}).get(p_key)
+
+        row: dict[str, Any] = {
+            "NIM": nim,
+            "Nama Mahasiswa": nama,
+            "Status": status,
+        }
+        for c in comps:
+            default_v = nilai_komp.get(c.nama)
+            row[c.nama] = float(default_v) if default_v is not None else (float(init_val) if init_val is not None else 0.0)
+        row["Hari Telat"] = hari_telat
+        row["Penyesuaian (%)"] = penyesuaian_pct
+        row["Catatan"] = catatan
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    col_cfg: dict[str, Any] = {
+        "NIM": st.column_config.TextColumn("NIM", disabled=True),
+        "Nama Mahasiswa": st.column_config.TextColumn("Nama Mahasiswa", disabled=True),
+        "Status": st.column_config.TextColumn("Status", disabled=True),
+        "Hari Telat": st.column_config.NumberColumn("Hari Telat", min_value=0, max_value=30, step=1),
+        "Penyesuaian (%)": st.column_config.NumberColumn(
+            "Penyesuaian (%)", min_value=0.0, max_value=100.0, step=1.0, format="%.1f"
+        ),
+    }
+    for c in comps:
+        col_cfg[c.nama] = st.column_config.NumberColumn(
+            f"{c.nama} ({c.bobot:.0f}%)",
+            min_value=0.0,
+            max_value=float(c.maks),
+            step=1.0,
+            format="%.2f",
+        )
+
+    edited_df = st.data_editor(
+        df,
+        hide_index=True,
+        width="stretch",
+        disabled=["NIM", "Nama Mahasiswa", "Status"],
+        column_config=col_cfg,
+        key=f"batch_editor_{p_key}",
+    )
+
+    if st.button(
+        "Simpan Semua Nilai Tabel Cepat",
+        disabled=not can_compute,
+        key=f"save_batch_{p_key}",
+    ):
+        for _, r in edited_df.iterrows():
+            nim = str(r["NIM"])
+            nilai_map = {c.nama: float(r[c.nama]) for c in comps}
+            days_late = int(r["Hari Telat"])
+            adj_pct = float(r["Penyesuaian (%)"])
+            denda = compute_late_penalty_fraction(rubric.terlambat, days_late)
+            skor_p, skor_akhir = compute_praktikum_score(
+                comps,
+                nilai_map,
+                denda_fraction=denda,
+                penyesuaian_fraction=adj_pct / 100.0,
+            )
+            scores_store.setdefault(nim, {})[p_key] = {
+                "nilai_komponen": nilai_map,
+                "hari_terlambat": days_late,
+                "denda_persen": round_score(denda * 100.0),
+                "penyesuaian_persen": round_score(adj_pct),
+                "skor_praktikum": skor_p,
+                "skor_akhir": skor_akhir,
+                "catatan": "" if pd.isna(r["Catatan"]) else str(r["Catatan"]).strip(),
+            }
+        st.success(f"Nilai tabel cepat Praktikum {selected_p} berhasil disimpan.")
+        st.rerun()
+
+
+def render_grading_page() -> None:
+    if not st.session_state.get("authenticated", False):
+        st.error("Silakan masuk terlebih dahulu melalui halaman utama.")
+        st.stop()
+
+    st.title("Penilaian")
+    st.caption("Draft tanpa arahan desain. Periksa berkas mahasiswa dan simpan nilai per komponen.")
+
+    roster = st.session_state.get("roster") or []
+    praktikum_list = st.session_state.get("praktikum_list") or []
+    if not roster or not praktikum_list:
+        st.info("Roster belum dimuat. Unggah Excel penilaian terlebih dahulu di halaman **1. Setup**.")
+        return
+
+    default_p = st.session_state.get("praktikum_aktif")
+    default_idx = praktikum_list.index(default_p) if default_p in praktikum_list else 0
+    selected_p = st.selectbox(
+        "Pilih praktikum",
+        options=praktikum_list,
+        index=default_idx,
+        format_func=lambda p: f"Praktikum {p}",
+        key="grade_praktikum_select",
+    )
+    st.session_state["praktikum_aktif"] = selected_p
+    p_key = str(selected_p)
+
+    rubric = _get_rubric()
+    comps = rubric.get_components(selected_p)
+    comp_errors = validate_components(comps, label=f"Praktikum {selected_p}")
+    can_compute = len(comp_errors) == 0
+
+    sub_pack = (st.session_state.get("submissions") or {}).get(p_key) or {}
+    entries = sub_pack.get("entries") or []
+    active_subs = get_active_submissions_by_nim(entries)
+    scores_store: dict[str, dict[str, Any]] = st.session_state.setdefault("scores", {})
+    flagged_nims = _flagged_nims_for_praktikum(p_key)
+
+    if not entries:
+        st.info(
+            f"Belum ada submission untuk Praktikum {selected_p}. "
+            "Unggah ZIP di halaman **2. Submission**, atau tetap isi nilai lewat mode penilaian cepat di bawah."
+        )
+
+    tab_detail, tab_batch = st.tabs(["Penilaian Per Mahasiswa", "Tabel Penilaian Cepat"])
+
+    with tab_batch:
+        _render_batch_tab(
+            roster,
+            p_key,
+            selected_p,
+            active_subs,
+            rubric,
+            scores_store,
+            flagged_nims,
+        )
+
+    with tab_detail:
+        col_list, col_viewer, col_form = st.columns([1.1, 2.0, 1.5])
+
+        with col_list:
+            st.subheader("Mahasiswa")
+            status_filter = st.selectbox(
+                "Filter status",
+                options=["Semua", "Belum dinilai", "Sudah dinilai", "Tidak mengumpulkan", "Perlu ditinjau"],
+                key=f"grade_filter_{p_key}",
+            )
+            filtered_roster = []
+            for s in roster:
+                nim = str(s.get("nim", ""))
+                st_label = _student_status(nim, p_key, active_subs, scores_store, flagged_nims)
+                if status_filter == "Semua" or st_label == status_filter:
+                    filtered_roster.append((s, st_label))
+
+            if not filtered_roster:
+                st.info("Tidak ada mahasiswa pada filter ini.")
+                return
+
+            nim_options = [str(s["nim"]) for s, _ in filtered_roster]
+            status_map = {str(s["nim"]): st_lbl for s, st_lbl in filtered_roster}
+            name_map = {str(s["nim"]): str(s["nama"]) for s, _ in filtered_roster}
+
+            state_key_sel = f"grade_selected_nim_{p_key}"
+            if st.session_state.get(state_key_sel) not in nim_options:
+                st.session_state[state_key_sel] = nim_options[0]
+
+            selected_nim = st.radio(
+                "Pilih mahasiswa",
+                options=nim_options,
+                index=nim_options.index(st.session_state[state_key_sel]),
+                format_func=lambda n: f"{name_map[n]} ({status_map[n]})",
+                label_visibility="collapsed",
+                key=f"radio_nim_{p_key}",
+            )
+            st.session_state[state_key_sel] = selected_nim
+            st.caption(f"NIM: `{selected_nim}`")
+
+        sub = active_subs.get(selected_nim)
+        files = (sub or {}).get("files") or []
+        code_files = [f for f in files if f.get("kind") == "code"]
+        report_files = [f for f in files if f.get("kind") == "report"]
+
+        with col_viewer:
+            st.subheader("Berkas Submission")
+            if not sub:
+                st.info("Mahasiswa ini belum memiliki submission cocok untuk praktikum ini.")
+            else:
+                req_keywords = rubric.kata_kunci_wajib.get(p_key) or []
+                comp_res = check_submission_completeness(files, required_keywords=req_keywords)
+                cm1, cm2, cm3 = st.columns(3)
+                cm1.metric("Berkas kode", comp_res.code_file_count)
+                cm2.metric("Baris kode (LOC)", comp_res.total_loc)
+                cm3.metric("Laporan", "Ada" if comp_res.has_report else "Tidak ada")
+
+                if sub.get("latest_timestamp"):
+                    st.caption(f"Waktu berkas terbaru di ZIP: `{sub['latest_timestamp']}`")
+
+                tab_kode, tab_lap = st.tabs(["Kode", "Laporan"])
+
+                with tab_kode:
+                    if not code_files:
+                        st.info("Tidak ada berkas kode (.java, .jsp, .html, .sql).")
+                    else:
+                        chosen_code = st.selectbox(
+                            "Pilih berkas kode",
+                            options=range(len(code_files)),
+                            format_func=lambda i: code_files[i].get("rel_path", ""),
+                            key=f"code_sel_{p_key}_{selected_nim}",
+                        )
+                        cf = code_files[chosen_code]
+                        cp = Path(str(cf.get("abs_path", "")))
+                        if not cp.exists():
+                            st.error("Berkas sementara tidak ditemukan. Unggah ulang ZIP di halaman Submission.")
+                        else:
+                            code_text = read_text_file_safe(cp)
+                            lang = _EXT_TO_LANG.get(str(cf.get("ext", "")).lower(), "text")
+                            st.code(code_text, language=lang, line_numbers=True)
+
+                        st.divider()
+                        if is_javac_available():
+                            if st.button("Cek Kompilasi Java (Tanpa Eksekusi)", key=f"javac_{p_key}_{selected_nim}"):
+                                with st.spinner("Mengompilasi sintaks Java..."):
+                                    c_res = compile_java_syntax_only(code_files)
+                                if c_res.success:
+                                    st.success(c_res.message)
+                                elif c_res.success is False:
+                                    st.error(c_res.message)
+                                    if c_res.stderr:
+                                        st.code(c_res.stderr, language="text")
+                                else:
+                                    st.info(c_res.message)
+                        else:
+                            st.caption("Compile-check Java (opsional FR-47) tidak aktif karena `javac` belum terpasang.")
+
+                with tab_lap:
+                    if not report_files:
+                        st.info("Tidak ada berkas laporan (.pdf, .docx, .md).")
+                    else:
+                        chosen_rep = st.selectbox(
+                            "Pilih berkas laporan",
+                            options=range(len(report_files)),
+                            format_func=lambda i: report_files[i].get("rel_path", ""),
+                            key=f"rep_sel_{p_key}_{selected_nim}",
+                        )
+                        rf = report_files[chosen_rep]
+                        rp = Path(str(rf.get("abs_path", "")))
+                        if not rp.exists():
+                            st.error("Berkas sementara tidak ditemukan. Unggah ulang ZIP di halaman Submission.")
+                        else:
+                            with st.spinner("Mengekstrak teks laporan..."):
+                                ext_rep = extract_report_text(rp)
+                            if ext_rep.warning:
+                                st.warning(ext_rep.warning)
+                            if not ext_rep.is_empty:
+                                st.text_area(
+                                    "Teks laporan",
+                                    value=ext_rep.text,
+                                    height=380,
+                                    disabled=True,
+                                    key=f"rep_txt_{p_key}_{selected_nim}_{chosen_rep}",
+                                )
+
+        with col_form:
+            st.subheader("Form Nilai")
+            if selected_nim in flagged_nims:
+                st.warning(
+                    "Status kemiripan: **Perlu ditinjau**. Periksa halaman **4. Kemiripan**. Tidak ada denda otomatis."
+                )
+
+            if not can_compute:
+                st.error(
+                    "Total bobot komponen bukan 100. Perhitungan dinonaktifkan.\n- "
+                    + "\n- ".join(comp_errors)
+                )
+
+            existing_rec = (scores_store.get(selected_nim) or {}).get(p_key) or {}
+            existing_komp = existing_rec.get("nilai_komponen") or {}
+            init_score_val = ((st.session_state.get("initial_scores") or {}).get(selected_nim) or {}).get(p_key)
+
+            # Saran kelengkapan kata kunci (FR-41)
+            req_kw = rubric.kata_kunci_wajib.get(p_key) or []
+            if sub and req_kw:
+                ck = check_submission_completeness(files, required_keywords=req_kw)
+                with st.expander("Saran kelengkapan kata kunci (FR-41)", expanded=False):
+                    if ck.found_keywords:
+                        st.success("Ditemukan: " + ", ".join(ck.found_keywords))
+                    if ck.missing_keywords:
+                        st.warning("Belum ditemukan: " + ", ".join(ck.missing_keywords))
+                    st.caption("Hasil ini hanya saran, bukan nilai final.")
+
+            # Hitung saran hari keterlambatan dari timestamp ZIP vs tenggat (FR-24).
+            default_days_late = int(existing_rec.get("hari_terlambat", 0))
+            if "hari_terlambat" not in existing_rec and sub:
+                deadline_dt = _parse_iso_dt(rubric.tenggat_per_praktikum.get(p_key))
+                submitted_dt = _parse_iso_dt(sub.get("latest_timestamp"))
+                default_days_late = compute_late_days(submitted_dt, deadline_dt)
+
+            nilai_input: dict[str, float] = {}
+            for c in comps:
+                default_val = existing_komp.get(c.nama)
+                if default_val is None:
+                    default_val = init_score_val if init_score_val is not None else 0.0
+                nilai_input[c.nama] = st.number_input(
+                    f"{c.nama} ({c.bobot:.0f}%, maks {c.maks:.0f})",
+                    min_value=0.0,
+                    max_value=float(c.maks),
+                    value=min(max(0.0, float(default_val)), float(c.maks)),
+                    step=1.0,
+                    key=f"score_{p_key}_{selected_nim}_{c.nama}",
+                )
+
+            hari_telat = st.number_input(
+                "Hari terlambat",
+                min_value=0,
+                max_value=30,
+                value=default_days_late,
+                step=1,
+                key=f"late_{p_key}_{selected_nim}",
+            )
+            adj_pct = st.number_input(
+                "Penyesuaian kemiripan manual (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(existing_rec.get("penyesuaian_persen", 0.0)),
+                step=5.0,
+                help="Opsional (FR-71). Tidak pernah diterapkan otomatis.",
+                key=f"adj_{p_key}_{selected_nim}",
+            )
+            catatan = st.text_area(
+                "Catatan penilaian",
+                value=str(existing_rec.get("catatan", "")),
+                height=100,
+                key=f"note_{p_key}_{selected_nim}",
+            )
+
+            if can_compute:
+                denda_frac = compute_late_penalty_fraction(rubric.terlambat, int(hari_telat))
+                prev_skor_p, prev_skor_akhir = compute_praktikum_score(
+                    comps,
+                    nilai_input,
+                    denda_fraction=denda_frac,
+                    penyesuaian_fraction=float(adj_pct) / 100.0,
+                )
+                sm1, sm2 = st.columns(2)
+                sm1.metric("Skor praktikum", f"{prev_skor_p:.2f}")
+                sm2.metric("Skor akhir", f"{prev_skor_akhir:.2f}")
+
+            def _persist_current() -> None:
+                denda_f = compute_late_penalty_fraction(rubric.terlambat, int(hari_telat))
+                sp, sa = compute_praktikum_score(
+                    comps,
+                    nilai_input,
+                    denda_fraction=denda_f,
+                    penyesuaian_fraction=float(adj_pct) / 100.0,
+                )
+                scores_store.setdefault(selected_nim, {})[p_key] = {
+                    "nilai_komponen": nilai_input,
+                    "hari_terlambat": int(hari_telat),
+                    "denda_persen": round_score(denda_f * 100.0),
+                    "penyesuaian_persen": round_score(float(adj_pct)),
+                    "skor_praktikum": sp,
+                    "skor_akhir": sa,
+                    "catatan": catatan.strip(),
+                }
+
+            b_save, b_next = st.columns(2)
+            if b_save.button("Simpan", disabled=not can_compute, width="stretch", key=f"save_{p_key}_{selected_nim}"):
+                _persist_current()
+                st.success("Nilai disimpan.")
+                st.rerun()
+
+            if b_next.button("Simpan & Berikutnya", disabled=not can_compute, width="stretch", key=f"save_next_{p_key}_{selected_nim}"):
+                _persist_current()
+                curr_idx = nim_options.index(selected_nim)
+                if curr_idx + 1 < len(nim_options):
+                    st.session_state[state_key_sel] = nim_options[curr_idx + 1]
+                st.rerun()
+
+
+render_grading_page()

@@ -1,0 +1,18 @@
+# Secrets and local environment
+.streamlit/secrets.toml
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Student data and temporary files
+*.xlsx
+*.zip
+tmp/
+sample_data/
+*.session.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

@@ -1,0 +1,107 @@
+"""Titik masuk PBO Grader dengan gerbang password (FR-01, FR-02, AC-08)."""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from core.auth import read_configured_password, verify_password
+from core.state import (
+    count_graded,
+    ensure_temp_dir,
+    init_session_state,
+    logout_session,
+)
+
+
+def _get_app_password() -> str | None:
+    try:
+        secrets_obj = st.secrets
+    except Exception:
+        return None
+    return read_configured_password(secrets_obj)
+
+
+def render_login_gate() -> None:
+    """Tampilkan halaman gerbang password. Tidak ada halaman lain yang bisa diakses."""
+    st.title("PBO Grader")
+    st.caption("Draft tanpa arahan desain (T0: kerangka dan gerbang password).")
+
+    configured_password = _get_app_password()
+    if configured_password is None:
+        st.error(
+            "Konfigurasi password belum ditemukan. "
+            "Buat file `.streamlit/secrets.toml` berisi `APP_PASSWORD = \"...\"` "
+            "untuk menjalankan secara lokal, atau atur `APP_PASSWORD` di menu "
+            "Settings > Secrets pada Streamlit Community Cloud."
+        )
+        return
+
+    with st.form("login_form", clear_on_submit=True):
+        password_input = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Masuk")
+
+    if submitted:
+        if verify_password(password_input, configured_password):
+            st.session_state["authenticated"] = True
+            ensure_temp_dir(st.session_state)
+            st.rerun()
+        else:
+            st.error("Password salah. Periksa kembali dan coba lagi.")
+
+
+def render_sidebar() -> None:
+    """Sidebar ringkas sesuai SRS bagian 7."""
+    with st.sidebar:
+        st.subheader("PBO Grader")
+        st.caption("Draft tanpa arahan desain")
+        st.divider()
+
+        kelas = st.session_state.get("kelas") or "Belum dimuat"
+        roster = st.session_state.get("roster") or []
+        praktikum_aktif = st.session_state.get("praktikum_aktif")
+        praktikum_label = f"Praktikum {praktikum_aktif}" if praktikum_aktif else "Belum dipilih"
+        sudah_dinilai = count_graded(st.session_state)
+
+        st.text(f"Kelas: {kelas}")
+        st.text(f"Mahasiswa: {len(roster)}")
+        st.text(f"Praktikum aktif: {praktikum_label}")
+        st.text(f"Sudah dinilai: {sudah_dinilai}")
+        st.divider()
+
+        if st.button("Keluar", use_container_width=True):
+            logout_session(st.session_state)
+            st.rerun()
+
+
+def render_home() -> None:
+    """Halaman awal setelah login pada tahap T0."""
+    st.title("Beranda")
+    st.caption("Draft tanpa arahan desain.")
+    st.info(
+        "Kerangka tahap T0 aktif. Sesi dan folder sementara sudah siap. "
+        "Halaman Setup (T1) akan ditambahkan pada tahap berikutnya."
+    )
+
+
+def main() -> None:
+    st.set_page_config(page_title="PBO Grader", layout="wide")
+    init_session_state(st.session_state)
+
+    if not st.session_state.get("authenticated", False):
+        render_login_gate()
+        return
+
+    ensure_temp_dir(st.session_state)
+    render_sidebar()
+
+    # Hanya daftarkan halaman yang benar-benar ada setelah autentikasi berhasil
+    # agar tidak ada bypass URL langsung ke halaman lain (AC-08).
+    pages = [
+        st.Page(render_home, title="Beranda", default=True),
+    ]
+    nav = st.navigation(pages)
+    nav.run()
+
+
+if __name__ == "__main__":
+    main()

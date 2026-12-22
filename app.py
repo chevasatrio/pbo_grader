@@ -74,12 +74,31 @@ def render_sidebar() -> None:
 
 
 def render_home() -> None:
-    """Halaman awal setelah login pada tahap T0."""
+    """Halaman awal setelah login."""
     st.title("Beranda")
     st.caption("Draft tanpa arahan desain.")
-    st.info(
-        "Kerangka tahap T0 aktif. Sesi dan folder sementara sudah siap. "
-        "Halaman Setup (T1) akan ditambahkan pada tahap berikutnya."
+
+    roster = st.session_state.get("roster") or []
+    praktikum_list = st.session_state.get("praktikum_list") or []
+    warnings = st.session_state.get("excel_warnings") or []
+
+    if not roster:
+        st.info(
+            "Belum ada Excel penilaian yang dimuat. "
+            "Buka menu **1. Setup** di sidebar untuk mengunggah berkas `.xlsx`."
+        )
+    else:
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Mahasiswa", len(roster))
+        col2.metric("Praktikum", len(praktikum_list))
+        col3.metric("Peringatan Excel", len(warnings))
+        st.success(
+            f"Roster kelas **{st.session_state.get('kelas') or '-'}** siap digunakan."
+        )
+
+    st.caption(
+        "Catatan tahap: T1 aktif (unggah dan validasi Excel penilaian). "
+        "Pengaturan indeks penilaian menyusul di T2, unggah ZIP submission di T3."
     )
 
 
@@ -98,6 +117,7 @@ def main() -> None:
     # agar tidak ada bypass URL langsung ke halaman lain (AC-08).
     pages = [
         st.Page(render_home, title="Beranda", default=True),
+        st.Page("pages/1_Setup.py", title="1. Setup"),
     ]
     nav = st.navigation(pages)
     nav.run()

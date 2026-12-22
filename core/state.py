@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 from collections.abc import MutableMapping
@@ -86,3 +87,73 @@ def count_graded(state: MutableMapping[str, Any]) -> int:
         else:
             total += 1
     return total
+
+
+SESSION_FORMAT_VERSION = 1
+_SESSION_KEYS = (
+    "kelas",
+    "excel_filename",
+    "excel_meta",
+    "excel_warnings",
+    "initial_scores",
+    "roster",
+    "praktikum_list",
+    "praktikum_aktif",
+    "rubric",
+    "submissions",
+    "scores",
+    "similarity_results",
+)
+
+
+def export_session_json(state: MutableMapping[str, Any], indent: int = 2) -> str:
+    """Serialisasi seluruh sesi kerja (tanpa binary Excel/ZIP) ke JSON (FR-03)."""
+    payload: dict[str, Any] = {"versi_sesi": SESSION_FORMAT_VERSION}
+    for key in _SESSION_KEYS:
+        val = state.get(key)
+        if key == "excel_meta" and isinstance(val, dict):
+            # Pastikan kunci dict numerik (mis. praktikum_cols) terserialisasi rapi.
+            payload[key] = val
+        else:
+            payload[key] = val
+    return json.dumps(payload, ensure_ascii=False, indent=indent, default=str)
+
+
+def import_session_json(state: MutableMapping[str, Any], raw_json: str | bytes) -> None:
+    """Muat ulang sesi kerja dari JSON ke session state (FR-03).
+
+    Mengangkat ValueError dengan pesan jelas bila format JSON tidak valid.
+    Tidak mengubah status login (authenticated) maupun folder sementara aktif.
+    """
+    try:
+        text = raw_json.decode("utf-8") if isinstance(raw_json, bytes) else raw_json
+        data = json.loads(text)
+    except Exception as exc:
+        raise ValueError("Berkas JSON sesi tidak dapat dibaca. Pastikan format JSON valid.") from exc
+
+    if not isinstance(data, dict) or "versi_sesi" not in data:
+        raise ValueError(
+            "Format JSON sesi tidak dikenali (field 'versi_sesi' tidak ditemukan)."
+        )
+
+    for key in _SESSION_KEYS:
+        if key in data:
+            val = data[key]
+            if key == "excel_meta" and isinstance(val, dict):
+                # Konversi kembali kunci praktikum_cols & praktikum_titles ke int bila berupa digit.
+                meta = dict(val)
+                for map_key in ("praktikum_cols", "praktikum_titles"):
+                    raw_map = meta.get(map_key)
+                    if isinstance(raw_map, dict):
+                        meta[map_key] = {
+                            (int(k) if str(k).isdigit() else k): v
+                            for k, v in raw_map.items()
+                        }
+                state[key] = meta
+            else:
+                state[key] = val
+
+    # Reset bytes Excel karena JSON tidak menyimpan file binary asli.
+    state["excel_bytes"] = None
+    state["excel_hash"] = None
+

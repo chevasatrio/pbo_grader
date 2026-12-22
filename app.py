@@ -68,7 +68,7 @@ def render_sidebar() -> None:
         st.text(f"Sudah dinilai: {sudah_dinilai}")
         st.divider()
 
-        if st.button("Keluar", use_container_width=True):
+        if st.button("Keluar", width="stretch"):
             logout_session(st.session_state)
             st.rerun()
 

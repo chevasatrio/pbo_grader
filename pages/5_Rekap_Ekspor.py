@@ -85,6 +85,16 @@ def render_recap_page() -> None:
     for p_key, pack in (st.session_state.get("submissions") or {}).items():
         sub_map[p_key] = set(get_active_submissions_by_nim(pack.get("entries") or []).keys())
 
+    only_active_p = st.checkbox(
+        "Hitung pembagi nilai akhir hanya dari praktikum yang sudah memiliki submission / nilai",
+        value=True,
+        help=(
+            "Mencegah praktikum minggu mendatang (yang ZIP-nya belum diunggah) dihitung 0 "
+            "saat mode tanpa submission diatur ke 'Dinilai 0'."
+        ),
+        key="recap_only_active_praktikum",
+    )
+
     recap_rows = build_recap_rows(
         roster=roster,
         praktikum_list=praktikum_list,
@@ -93,7 +103,29 @@ def render_recap_page() -> None:
         initial_scores=initial_scores,
         similarity_status_by_nim=sim_status_map,
         submitted_nims_by_praktikum=sub_map,
+        include_ungraded_praktikum=not only_active_p,
     )
+
+    active_p_count = sum(
+        1
+        for p in praktikum_list
+        if sub_map.get(str(p))
+        or any(
+            (isinstance(scores_store.get(str(s.get("nim", ""))), dict) and str(p) in scores_store[str(s.get("nim", ""))])
+            or (isinstance(initial_scores.get(str(s.get("nim", ""))), dict) and str(p) in initial_scores[str(s.get("nim", ""))])
+            for s in roster
+        )
+    )
+    if only_active_p:
+        st.caption(
+            f"Pembagi nilai akhir memakai **{active_p_count}** praktikum aktif "
+            f"(dari {len(praktikum_list)} praktikum di Excel), mode tanpa submission: **{rubric.tanpa_submission}**."
+        )
+    else:
+        st.caption(
+            f"Pembagi nilai akhir memakai seluruh **{len(praktikum_list)}** praktikum di Excel, "
+            f"mode tanpa submission: **{rubric.tanpa_submission}**."
+        )
 
     any_scores = any(r["Jumlah Dinilai"] > 0 for r in recap_rows)
     if not any_scores:
@@ -113,10 +145,20 @@ def render_recap_page() -> None:
     )
 
     with tab_table:
-        search_q = st.text_input("Cari NIM atau Nama", value="", key="recap_search").strip().lower()
+        f_col1, f_col2, f_col3 = st.columns([2, 1, 1.3])
+        search_q = f_col1.text_input("Cari NIM atau Nama", value="", key="recap_search").strip().lower()
+        huruf_opts = sorted({r["Huruf"] for r in recap_rows})
+        sim_opts = sorted({r["Status Kemiripan"] for r in recap_rows})
+        selected_huruf = f_col2.multiselect("Filter Huruf", options=huruf_opts, key="recap_filter_huruf")
+        selected_sim = f_col3.multiselect("Filter Status Kemiripan", options=sim_opts, key="recap_filter_sim")
+
         table_data = []
         for r in recap_rows:
             if search_q and search_q not in r["NIM"].lower() and search_q not in r["Nama Mahasiswa"].lower():
+                continue
+            if selected_huruf and r["Huruf"] not in selected_huruf:
+                continue
+            if selected_sim and r["Status Kemiripan"] not in selected_sim:
                 continue
             item: dict[str, Any] = {
                 "No": str(r["No"]),
@@ -236,6 +278,7 @@ def render_recap_page() -> None:
                 {
                     "Praktikum": f"Praktikum {p}",
                     "Skor Akhir": f"{val:.2f}" if val is not None else "-",
+                    "Sumber": rec.get("sumber", "-") if rec else "-",
                     "Hari Telat": rec.get("hari_terlambat", 0) if rec else "-",
                     "Denda (%)": f"{float(rec.get('denda_persen', 0.0)):.2f}" if rec else "-",
                     "Penyesuaian (%)": f"{float(rec.get('penyesuaian_persen', 0.0)):.2f}" if rec else "-",
@@ -243,6 +286,27 @@ def render_recap_page() -> None:
                 }
             )
         st.dataframe(pd.DataFrame(detail_rows), hide_index=True, width="stretch")
+
+        # FR-54: Tampilkan rincian nilai per komponen bila tersedia.
+        comp_rows = []
+        for p in praktikum_list:
+            p_key = str(p)
+            rec = per_nim_scores.get(p_key) if isinstance(per_nim_scores.get(p_key), dict) else {}
+            nilai_komp = rec.get("nilai_komponen") or {}
+            rincian_auto = rec.get("rincian_otomatis") or {}
+            for komp_nama, komp_skor in nilai_komp.items():
+                info = rincian_auto.get(komp_nama) or {}
+                comp_rows.append(
+                    {
+                        "Praktikum": f"P{p}",
+                        "Komponen": komp_nama,
+                        "Nilai": f"{float(komp_skor):.2f}",
+                        "Alasan": info.get("alasan", "-"),
+                    }
+                )
+        if comp_rows:
+            with st.expander("Rincian nilai per komponen", expanded=False):
+                st.dataframe(pd.DataFrame(comp_rows), hide_index=True, width="stretch")
 
     with tab_export:
         kelas = st.session_state.get("kelas") or "Kelas"

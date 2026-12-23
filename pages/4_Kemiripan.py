@@ -26,14 +26,14 @@ def _render_highlighted_code(source_text: str, matched_lines: set[int]) -> str:
         escaped = html.escape(line) if line else " "
         if idx in matched_lines:
             rendered.append(
-                f'<div style="background:#fef08a;color:#1f2937;padding:0 6px;">'
-                f'<span style="color:#6b7280;display:inline-block;width:3.2em;user-select:none;">{idx}</span>'
+                f'<div style="background:#fef08a;color:#111827;padding:0 6px;">'
+                f'<span style="color:#374151;display:inline-block;width:3.2em;user-select:none;">{idx}</span>'
                 f"{escaped}</div>"
             )
         else:
             rendered.append(
                 f'<div style="padding:0 6px;">'
-                f'<span style="color:#9ca3af;display:inline-block;width:3.2em;user-select:none;">{idx}</span>'
+                f'<span style="color:#4b5563;display:inline-block;width:3.2em;user-select:none;">{idx}</span>'
                 f"{escaped}</div>"
             )
     return (

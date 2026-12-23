@@ -68,9 +68,30 @@ def render_sidebar() -> None:
         st.text(f"Sudah dinilai: {sudah_dinilai}")
         st.divider()
 
-        if st.button("Keluar", width="stretch"):
-            logout_session(st.session_state)
-            st.rerun()
+        has_session_data = bool(
+            roster
+            or st.session_state.get("submissions")
+            or st.session_state.get("scores")
+        )
+        if st.session_state.get("confirm_logout", False):
+            st.warning(
+                "Keluar akan menghapus seluruh sesi dan berkas sementara. "
+                "Pastikan sudah mengunduh JSON sesi atau Excel hasil."
+            )
+            c_yes, c_no = st.columns(2)
+            if c_yes.button("Ya, Keluar", type="primary", width="stretch"):
+                logout_session(st.session_state)
+                st.rerun()
+            if c_no.button("Batal", width="stretch"):
+                st.session_state["confirm_logout"] = False
+                st.rerun()
+        else:
+            if st.button("Keluar", width="stretch"):
+                if has_session_data:
+                    st.session_state["confirm_logout"] = True
+                    st.rerun()
+                logout_session(st.session_state)
+                st.rerun()
 
 
 def render_home() -> None:

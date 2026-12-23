@@ -153,6 +153,8 @@ def render_submission_page() -> None:
     m4.metric(STATUS_GANDA, counts[STATUS_GANDA])
     m5.metric("Belum mengumpulkan", counts["Belum mengumpulkan"])
 
+    st.page_link("pages/3_Penilaian.py", label="Lanjut ke Penilaian Otomatis (Auto-Grader)")
+
     tab_match, tab_missing = st.tabs(["Tabel Pencocokan", "Belum Mengumpulkan"])
 
     with tab_match:

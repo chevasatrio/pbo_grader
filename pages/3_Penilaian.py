@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
+from core.auto_grader import (
+    AutoGradeConfig,
+    auto_grade_batch,
+    auto_grade_single,
+    parse_deadline_dt,
+)
 from core.checks import (
     check_submission_completeness,
     compile_java_syntax_only,
@@ -49,18 +54,6 @@ def _get_rubric() -> Rubric:
     rubric = default_rubric(kelas=kelas, praktikum_list=praktikum_list)
     st.session_state["rubric"] = rubric.to_dict()
     return rubric
-
-
-def _parse_iso_dt(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    text = str(value).strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-    return None
 
 
 def _flagged_nims_for_praktikum(p_key: str) -> set[str]:
@@ -197,9 +190,228 @@ def _render_batch_tab(
                 "skor_praktikum": skor_p,
                 "skor_akhir": skor_akhir,
                 "catatan": "" if pd.isna(r["Catatan"]) else str(r["Catatan"]).strip(),
+                "sumber": "manual",
             }
         st.success(f"Nilai tabel cepat Praktikum {selected_p} berhasil disimpan.")
         st.rerun()
+
+
+def _render_auto_grader_tab(
+    roster: list[dict[str, Any]],
+    p_key: str,
+    selected_p: int,
+    active_subs: dict[str, dict[str, Any]],
+    rubric: Rubric,
+    scores_store: dict[str, dict[str, Any]],
+    flagged_nims: set[str],
+) -> None:
+    """Tab utama untuk menjalankan penilaian otomatis satu klik (statis & aman)."""
+    comps = rubric.get_components(selected_p)
+    comp_errors = validate_components(comps, label=f"Praktikum {selected_p}")
+    can_compute = len(comp_errors) == 0
+
+    st.info(
+        "Auto-grader menilai seluruh submission **secara otomatis dan deterministik** "
+        "berdasarkan analisis statis berkas kode & laporan (jumlah baris kode, kata kunci wajib, "
+        "struktur OOP, bagian laporan, gambar/screenshot di PDF/DOCX, serta kompilasi sintaks `javac` "
+        "opsional). **Kode mahasiswa tidak pernah dijalankan.** Indikasi kemiripan tidak mengurangi nilai otomatis."
+    )
+
+    if not active_subs:
+        st.warning(
+            f"Belum ada submission yang cocok untuk Praktikum {selected_p}. "
+            "Unggah ZIP submission terlebih dahulu di halaman **2. Submission**."
+        )
+
+    if not can_compute:
+        st.error(
+            "Penilaian otomatis dinonaktifkan karena total bobot komponen bukan 100.\n- "
+            + "\n- ".join(comp_errors)
+        )
+
+    default_kw = ", ".join(rubric.kata_kunci_wajib.get(p_key) or [])
+    javac_ready = is_javac_available()
+
+    with st.expander("Pengaturan Kriteria Auto-Grader", expanded=True):
+        c1, c2 = st.columns(2)
+        target_loc = c1.number_input(
+            "Target baris kode (LOC) untuk skor LOC penuh",
+            min_value=5,
+            max_value=2000,
+            value=40,
+            step=5,
+            key=f"ag_loc_{p_key}",
+        )
+        target_words = c2.number_input(
+            "Target jumlah kata laporan untuk skor penuh",
+            min_value=30,
+            max_value=5000,
+            value=250,
+            step=25,
+            key=f"ag_words_{p_key}",
+        )
+
+        kw_input = st.text_input(
+            "Kata kunci kode wajib (pisahkan dengan koma)",
+            value=default_kw,
+            help="Contoh untuk Praktikum 10: try, catch, Scanner",
+            key=f"ag_kw_{p_key}",
+        )
+        req_files_input = st.text_input(
+            "Nama berkas wajib (opsional, pisahkan dengan koma)",
+            value="",
+            help="Contoh: Main.java, laporan.pdf",
+            key=f"ag_files_{p_key}",
+        )
+
+        o1, o2, o3 = st.columns(3)
+        use_javac = o1.checkbox(
+            "Cek kompilasi sintaks Java (javac)"
+            + ("" if javac_ready else " — javac tidak tersedia"),
+            value=False,
+            disabled=not javac_ready,
+            key=f"ag_javac_{p_key}",
+        )
+        grade_missing = o2.checkbox(
+            "Beri skor 0 untuk yang tidak mengumpulkan",
+            value=(rubric.tanpa_submission == "nol"),
+            key=f"ag_missing_{p_key}",
+        )
+        overwrite = o3.checkbox(
+            "Timpa nilai yang sudah ada",
+            value=False,
+            key=f"ag_overwrite_{p_key}",
+        )
+
+    existing_count = sum(
+        1 for s in roster if isinstance((scores_store.get(str(s.get("nim", ""))) or {}).get(p_key), dict)
+    )
+    confirm_overwrite = True
+    if overwrite and existing_count > 0:
+        confirm_overwrite = st.checkbox(
+            f"Konfirmasi: saya yakin ingin menimpa {existing_count} nilai yang sudah tersimpan pada Praktikum {selected_p}",
+            value=False,
+            key=f"ag_confirm_overwrite_{p_key}",
+        )
+
+    parsed_kw = [k.strip() for k in kw_input.split(",") if k.strip()]
+    parsed_files = [f.strip() for f in req_files_input.split(",") if f.strip()]
+
+    if st.button(
+        f"Generate Nilai Otomatis Praktikum {selected_p} ({len(active_subs)} submission)",
+        type="primary",
+        disabled=(not can_compute or len(active_subs) == 0 or not confirm_overwrite),
+        width="stretch",
+        key=f"run_ag_{p_key}",
+    ):
+        # Sinkronkan kata kunci wajib ke rubrik sesi agar ikut tersimpan di JSON indeks/sesi.
+        if parsed_kw:
+            rubric.kata_kunci_wajib[p_key] = parsed_kw
+        else:
+            rubric.kata_kunci_wajib.pop(p_key, None)
+        st.session_state["rubric"] = rubric.to_dict()
+
+        cfg = AutoGradeConfig(
+            target_loc=int(target_loc),
+            target_report_words=int(target_words),
+            use_javac=bool(use_javac),
+            grade_missing_as_zero=bool(grade_missing),
+            overwrite_existing=bool(overwrite),
+            required_keywords=parsed_kw,
+            required_files=parsed_files,
+        )
+        prog = st.progress(0.0, text="Menilai submission secara otomatis...")
+        summary = auto_grade_batch(
+            roster=roster,
+            active_submissions_by_nim=active_subs,
+            rubric=rubric,
+            praktikum=selected_p,
+            scores_store=scores_store,
+            config=cfg,
+            progress_callback=lambda frac: prog.progress(min(1.0, frac)),
+        )
+        prog.empty()
+        st.session_state[f"ag_last_summary_{p_key}"] = summary
+        st.rerun()
+
+    last_summary = st.session_state.get(f"ag_last_summary_{p_key}")
+    if last_summary:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Berhasil dinilai", last_summary["graded_count"])
+        m2.metric("Dilewati (tidak kumpul)", last_summary["skipped_missing_count"])
+        m3.metric("Dilewati (sudah ada nilai)", last_summary["skipped_existing_count"])
+        m4.metric("Perlu cek visual (PDF scan)", len(last_summary["scan_warning_nims"]))
+        if last_summary["scan_warning_nims"]:
+            st.warning(
+                "Terdapat laporan PDF scan/tanpa teks pada NIM: "
+                + ", ".join(last_summary["scan_warning_nims"])
+                + ". Disarankan meninjau ulang secara visual."
+            )
+
+    # Tabel hasil nilai otomatis beserta alasan ringkas.
+    result_rows = []
+    for s in roster:
+        nim = str(s.get("nim", ""))
+        rec = (scores_store.get(nim) or {}).get(p_key)
+        if not isinstance(rec, dict):
+            continue
+        metrik = rec.get("metrik_submission") or {}
+        row: dict[str, Any] = {
+            "NIM": nim,
+            "Nama Mahasiswa": str(s.get("nama", "")),
+            "Sumber": rec.get("sumber", "manual"),
+            "Status": _student_status(nim, p_key, active_subs, scores_store, flagged_nims),
+            "Skor Praktikum": round(float(rec.get("skor_praktikum", 0.0)), 2),
+            "Denda (%)": round(float(rec.get("denda_persen", 0.0)), 2),
+            "Skor Akhir": round(float(rec.get("skor_akhir", 0.0)), 2),
+            "LOC": metrik.get("total_loc", "-"),
+            "Kata Laporan": metrik.get("report_word_count", "-"),
+            "Gambar Laporan": metrik.get("report_image_count", "-"),
+        }
+        result_rows.append(row)
+
+    st.divider()
+    st.subheader("Hasil Nilai Tersimpan")
+    if not result_rows:
+        st.info(
+            "Belum ada nilai yang digenerate untuk praktikum ini. "
+            "Klik tombol **Generate Nilai Otomatis** di atas untuk mulai menilai."
+        )
+        return
+
+    st.dataframe(
+        pd.DataFrame(result_rows),
+        hide_index=True,
+        width="stretch",
+        column_config={"NIM": st.column_config.TextColumn("NIM")},
+    )
+
+    # Rincian alasan per mahasiswa agar sepenuhnya transparan.
+    with st.expander("Lihat rincian alasan penilaian otomatis per mahasiswa", expanded=False):
+        options_nim = [r["NIM"] for r in result_rows]
+        name_lookup = {r["NIM"]: r["Nama Mahasiswa"] for r in result_rows}
+        inspect_nim = st.selectbox(
+            "Pilih mahasiswa",
+            options=options_nim,
+            format_func=lambda n: f"{n} - {name_lookup[n]}",
+            key=f"ag_inspect_{p_key}",
+        )
+        rec = (scores_store.get(inspect_nim) or {}).get(p_key) or {}
+        rincian = rec.get("rincian_otomatis") or {}
+        if rincian:
+            detail_rows = []
+            for comp_name, info in rincian.items():
+                detail_rows.append(
+                    {
+                        "Komponen": comp_name,
+                        "Evaluator": info.get("kategori", "-"),
+                        "Skor": f"{float((rec.get('nilai_komponen') or {}).get(comp_name, 0.0)):.2f}",
+                        "Alasan": info.get("alasan", ""),
+                    }
+                )
+            st.dataframe(pd.DataFrame(detail_rows), hide_index=True, width="stretch")
+        else:
+            st.caption("Catatan: " + (rec.get("catatan") or "-"))
 
 
 def render_grading_page() -> None:
@@ -245,7 +457,20 @@ def render_grading_page() -> None:
             "Unggah ZIP di halaman **2. Submission**, atau tetap isi nilai lewat mode penilaian cepat di bawah."
         )
 
-    tab_detail, tab_batch = st.tabs(["Penilaian Per Mahasiswa", "Tabel Penilaian Cepat"])
+    tab_auto, tab_detail, tab_batch = st.tabs(
+        ["Penilaian Otomatis", "Tinjau / Edit Per Mahasiswa", "Tabel Penilaian Cepat"]
+    )
+
+    with tab_auto:
+        _render_auto_grader_tab(
+            roster,
+            p_key,
+            selected_p,
+            active_subs,
+            rubric,
+            scores_store,
+            flagged_nims,
+        )
 
     with tab_batch:
         _render_batch_tab(
@@ -396,8 +621,46 @@ def render_grading_page() -> None:
                     + "\n- ".join(comp_errors)
                 )
 
+            if sub and can_compute:
+                if st.button(
+                    "Generate Ulang Nilai Mahasiswa Ini",
+                    width="stretch",
+                    key=f"ag_one_{p_key}_{selected_nim}",
+                ):
+                    cfg_one = AutoGradeConfig(
+                        target_loc=int(st.session_state.get(f"ag_loc_{p_key}", 40)),
+                        target_report_words=int(st.session_state.get(f"ag_words_{p_key}", 250)),
+                        use_javac=bool(st.session_state.get(f"ag_javac_{p_key}", False)),
+                        grade_missing_as_zero=False,
+                        overwrite_existing=True,
+                        required_keywords=[
+                            k.strip()
+                            for k in str(
+                                st.session_state.get(
+                                    f"ag_kw_{p_key}",
+                                    ",".join(rubric.kata_kunci_wajib.get(p_key) or []),
+                                )
+                            ).split(",")
+                            if k.strip()
+                        ],
+                    )
+                    res_one = auto_grade_single(
+                        nim=selected_nim,
+                        submission=sub,
+                        rubric=rubric,
+                        praktikum=selected_p,
+                        config=cfg_one,
+                        existing_record=(scores_store.get(selected_nim) or {}).get(p_key),
+                    )
+                    if res_one.record is not None:
+                        scores_store.setdefault(selected_nim, {})[p_key] = res_one.record
+                        st.success("Nilai otomatis berhasil digenerate untuk mahasiswa ini.")
+                        st.rerun()
+
             existing_rec = (scores_store.get(selected_nim) or {}).get(p_key) or {}
             existing_komp = existing_rec.get("nilai_komponen") or {}
+            if existing_rec.get("sumber"):
+                st.caption(f"Sumber nilai saat ini: **{existing_rec['sumber']}**")
             init_score_val = ((st.session_state.get("initial_scores") or {}).get(selected_nim) or {}).get(p_key)
 
             # Saran kelengkapan kata kunci (FR-41)
@@ -414,8 +677,8 @@ def render_grading_page() -> None:
             # Hitung saran hari keterlambatan dari timestamp ZIP vs tenggat (FR-24).
             default_days_late = int(existing_rec.get("hari_terlambat", 0))
             if "hari_terlambat" not in existing_rec and sub:
-                deadline_dt = _parse_iso_dt(rubric.tenggat_per_praktikum.get(p_key))
-                submitted_dt = _parse_iso_dt(sub.get("latest_timestamp"))
+                deadline_dt = parse_deadline_dt(rubric.tenggat_per_praktikum.get(p_key))
+                submitted_dt = parse_deadline_dt(sub.get("latest_timestamp"))
                 default_days_late = compute_late_days(submitted_dt, deadline_dt)
 
             nilai_input: dict[str, float] = {}
@@ -484,6 +747,7 @@ def render_grading_page() -> None:
                     "skor_praktikum": sp,
                     "skor_akhir": sa,
                     "catatan": catatan.strip(),
+                    "sumber": "manual",
                 }
 
             b_save, b_next = st.columns(2)

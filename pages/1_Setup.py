@@ -7,6 +7,7 @@ import hashlib
 import pandas as pd
 import streamlit as st
 
+from core.auto_grader import parse_deadline_dt
 from core.excel_io import ExcelParseError, ParsedExcel, column_summary, parse_excel_bytes
 from core.rubric import (
     Component,
@@ -364,7 +365,10 @@ def _render_rubric_tab() -> None:
                     st.rerun()
 
     with sub_bobot:
-        st.write("Bobot tiap praktikum terhadap nilai akhir (awal: sama rata = 1.00):")
+        st.write(
+            "Atur bobot terhadap nilai akhir (awal: sama rata = 1.00), tenggat opsional, "
+            "dan kata kunci kode wajib per praktikum (dipakai oleh Auto-Grader & saran kelengkapan)."
+        )
         weight_df = pd.DataFrame(
             [
                 {
@@ -372,6 +376,7 @@ def _render_rubric_tab() -> None:
                     "Label": f"Praktikum {p}",
                     "Bobot": float(rubric.bobot_praktikum.get(str(p), 1.0)),
                     "Tenggat (opsional)": rubric.tenggat_per_praktikum.get(str(p), ""),
+                    "Kata Kunci Wajib": ", ".join(rubric.kata_kunci_wajib.get(str(p)) or []),
                 }
                 for p in praktikum_list
             ]
@@ -388,21 +393,58 @@ def _render_rubric_tab() -> None:
                 "Tenggat (opsional)": st.column_config.TextColumn(
                     "Tenggat (YYYY-MM-DD HH:MM)"
                 ),
+                "Kata Kunci Wajib": st.column_config.TextColumn(
+                    "Kata Kunci Wajib (pisah koma)"
+                ),
             },
             key="bobot_praktikum_editor",
         )
-        if st.button("Simpan Bobot & Tenggat Praktikum", key="save_praktikum_weights"):
+        if st.button("Simpan Bobot, Tenggat & Kata Kunci", key="save_praktikum_weights"):
+            invalid_deadlines: list[str] = []
+            pending_weights: dict[str, float] = {}
+            pending_deadlines: dict[str, str] = {}
+            pending_keywords: dict[str, list[str]] = {}
+
             for _, row in edited_weights.iterrows():
                 key = str(int(row["Praktikum"]))
-                rubric.bobot_praktikum[key] = max(0.0, float(row["Bobot"]))
+                pending_weights[key] = max(0.0, float(row["Bobot"]))
+
                 tenggat_raw = row.get("Tenggat (opsional)")
                 tenggat_text = "" if pd.isna(tenggat_raw) else str(tenggat_raw).strip()
                 if tenggat_text:
-                    rubric.tenggat_per_praktikum[key] = tenggat_text
-                else:
-                    rubric.tenggat_per_praktikum.pop(key, None)
-            _save_rubric(rubric)
-            st.rerun()
+                    if parse_deadline_dt(tenggat_text) is None:
+                        invalid_deadlines.append(
+                            f"Praktikum {key}: '{tenggat_text}' tidak valid (gunakan YYYY-MM-DD HH:MM)."
+                        )
+                    else:
+                        pending_deadlines[key] = tenggat_text
+
+                kw_raw = row.get("Kata Kunci Wajib")
+                kw_text = "" if pd.isna(kw_raw) else str(kw_raw).strip()
+                kw_list = [item.strip() for item in kw_text.split(",") if item.strip()]
+                if kw_list:
+                    pending_keywords[key] = kw_list
+
+            if invalid_deadlines:
+                st.error(
+                    "Format tenggat belum valid sehingga perubahan belum disimpan:\n- "
+                    + "\n- ".join(invalid_deadlines)
+                )
+            else:
+                rubric.bobot_praktikum.update(pending_weights)
+                for p in praktikum_list:
+                    pk = str(p)
+                    if pk in pending_deadlines:
+                        rubric.tenggat_per_praktikum[pk] = pending_deadlines[pk]
+                    else:
+                        rubric.tenggat_per_praktikum.pop(pk, None)
+                    if pk in pending_keywords:
+                        rubric.kata_kunci_wajib[pk] = pending_keywords[pk]
+                    else:
+                        rubric.kata_kunci_wajib.pop(pk, None)
+                _save_rubric(rubric)
+                st.success("Bobot, tenggat, dan kata kunci wajib tersimpan.")
+                st.rerun()
 
     with sub_aturan:
         tanpa_sub = st.radio(

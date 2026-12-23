@@ -22,12 +22,33 @@ def build_recap_rows(
     initial_scores: dict[str, dict[str, float]] | None = None,
     similarity_status_by_nim: dict[str, str] | None = None,
     submitted_nims_by_praktikum: dict[str, set[str]] | None = None,
+    include_ungraded_praktikum: bool = True,
 ) -> list[dict[str, Any]]:
-    """Bangun baris rekap lengkap per mahasiswa untuk tabel UI dan ekspor."""
+    """Bangun baris rekap lengkap per mahasiswa untuk tabel UI dan ekspor.
+
+    Bila include_ungraded_praktikum=False, praktikum yang belum memiliki submission
+    maupun nilai satu pun (mis. modul minggu mendatang) dikeluarkan dari pembagi.
+    """
     rows: list[dict[str, Any]] = []
     init_map = initial_scores or {}
     sim_map = similarity_status_by_nim or {}
     sub_map = submitted_nims_by_praktikum or {}
+
+    # Tentukan daftar praktikum aktif yang masuk pembagi nilai akhir.
+    if include_ungraded_praktikum:
+        denominator_praktikum = list(praktikum_list)
+    else:
+        denominator_praktikum = []
+        for p_num in praktikum_list:
+            p_key = str(p_num)
+            has_sub = bool(sub_map.get(p_key))
+            has_score = any(
+                (isinstance(scores.get(str(s.get("nim", ""))), dict) and p_key in scores[str(s.get("nim", ""))])
+                or (isinstance(init_map.get(str(s.get("nim", ""))), dict) and p_key in init_map[str(s.get("nim", ""))])
+                for s in roster
+            )
+            if has_sub or has_score:
+                denominator_praktikum.append(p_num)
 
     for student in roster:
         nim = str(student.get("nim", ""))
@@ -58,17 +79,13 @@ def build_recap_rows(
                 p_scores_for_avg[p_key] = val
                 graded_count += 1
             else:
-                # Bedakan praktikum tanpa submission vs belum dijalankan.
-                if p_key in sub_map and nim not in sub_map[p_key]:
-                    p_scores_for_avg[p_key] = None
-                else:
-                    p_scores_for_avg[p_key] = None
+                p_scores_for_avg[p_key] = None
 
         nilai_akhir = compute_final_score(
             scores_by_praktikum=p_scores_for_avg,
             bobot_praktikum=rubric.bobot_praktikum,
             tanpa_submission=rubric.tanpa_submission,
-            praktikum_list=praktikum_list,
+            praktikum_list=denominator_praktikum,
         )
         huruf = rubric.get_letter_grade(nilai_akhir) if nilai_akhir is not None else "-"
 

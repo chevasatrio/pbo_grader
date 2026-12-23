@@ -457,3 +457,17 @@ Aturan kerja:
 
 Mulai dari T0.
 ```
+
+---
+
+## 14. Catatan Perubahan (Addendum)
+
+### v1.1 (2026-12-24) — Penilaian Otomatis (Auto-Grader)
+Atas permintaan pemilik proyek, ditambahkan mode **Auto-Grader statis** (`core/auto_grader.py`) sebagai perluasan dari `FR-41` dan `FR-43`:
+- Penilaian seluruh submission dapat di-generate otomatis dalam satu klik tanpa input manual satu per satu.
+- Tetap mematuhi batasan keamanan utama: **tidak pernah menjalankan kode mahasiswa** (opsional hanya `javac` untuk sintaks).
+- Skor bersifat deterministik dan menyertakan alasan terukur per komponen (LOC, kata kunci wajib, struktur OOP, bagian laporan, deteksi gambar/screenshot di PDF/DOCX, serta kompilasi sintaks opsional).
+- Tidak pernah menerapkan pengurangan nilai otomatis untuk indikasi kemiripan (`FR-71`, `FR-72` tetap berlaku).
+- Asprak tetap dapat meninjau ulang atau mengubah nilai secara manual; setiap skor menyimpan penanda `sumber` (`otomatis` / `manual`).
+- Laporan PDF scan (tanpa teks terbaca) diberi peringatan otomatis agar ditinjau visual.
+- Pembagi nilai akhir pada halaman Rekap menyediakan opsi menghitung hanya praktikum aktif (sudah punya submission/nilai) agar praktikum minggu mendatang tidak dihitung `0`.

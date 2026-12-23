@@ -26,6 +26,13 @@ from core.state import export_session_json, import_session_json, init_session_st
 def test_ac03_exact_scoring_example() -> None:
     """SRS bagian 8 / AC-03: 76.50, 68.85, dan 78.45."""
     rubric = default_rubric()
+    srs_components = [
+        Component(nama="Pendahuluan dan tujuan", bobot=10.0, maks=100.0),
+        Component(nama="Implementasi kode", bobot=35.0, maks=100.0),
+        Component(nama="Hasil dan tangkapan layar", bobot=20.0, maks=100.0),
+        Component(nama="Analisis", bobot=25.0, maks=100.0),
+        Component(nama="Kesimpulan", bobot=10.0, maks=100.0),
+    ]
     sample_values = {
         "Pendahuluan dan tujuan": 80,
         "Implementasi kode": 90,
@@ -35,7 +42,7 @@ def test_ac03_exact_scoring_example() -> None:
     }
 
     skor_p, skor_tanpa_denda = compute_praktikum_score(
-        rubric.get_components(2),
+        srs_components,
         sample_values,
         denda_fraction=0.0,
     )
@@ -46,7 +53,7 @@ def test_ac03_exact_scoring_example() -> None:
     assert denda_1_hari == pytest.approx(0.10)
 
     skor_p2, skor_terlambat = compute_praktikum_score(
-        rubric.get_components(3),
+        srs_components,
         sample_values,
         denda_fraction=denda_1_hari,
     )

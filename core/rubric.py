@@ -264,9 +264,9 @@ def default_rubric(
         kelas=kelas,
         komponen_default=[
             Component(nama="Pendahuluan dan tujuan", bobot=10.0, maks=100.0),
-            Component(nama="Implementasi kode", bobot=35.0, maks=100.0),
-            Component(nama="Hasil dan tangkapan layar", bobot=20.0, maks=100.0),
+            Component(nama="Hasil dan tangkapan layar", bobot=35.0, maks=100.0),
             Component(nama="Analisis", bobot=25.0, maks=100.0),
+            Component(nama="Kelengkapan dan kerapian laporan", bobot=20.0, maks=100.0),
             Component(nama="Kesimpulan", bobot=10.0, maks=100.0),
         ],
         komponen_per_praktikum={},

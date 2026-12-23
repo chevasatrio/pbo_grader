@@ -79,14 +79,50 @@ _COMMENT_LINE_RE = re.compile(r"^\s*(//|/\*|\*|<!--|--)")
 
 
 @dataclass
+class ComponentScoreRule:
+    """Aturan skor langsung per komponen (dalam poin 0..maks komponen)."""
+
+    skor_penuh: float = 100.0
+    skor_sebagian: float = 65.0
+    skor_scan: float = 75.0
+    skor_kosong: float = 0.0
+
+
+@dataclass
 class AutoGradeConfig:
     target_loc: int = 40
-    target_report_words: int = 250
+    target_report_words: int = 150
+    target_gambar: int = 2
+    wajib_berkas_kode: bool = False
     use_javac: bool = False
     grade_missing_as_zero: bool = False
-    overwrite_existing: bool = True
+    overwrite_existing: bool = False
     required_keywords: list[str] = field(default_factory=list)
     required_files: list[str] = field(default_factory=list)
+    # Persentase bawaan (0..100 terhadap maks komponen) bila rules_by_component kosong.
+    default_skor_penuh: float = 100.0
+    default_skor_sebagian: float = 65.0
+    default_skor_scan: float = 75.0
+    default_skor_kosong: float = 0.0
+    rules_by_component: dict[str, ComponentScoreRule] = field(default_factory=dict)
+
+    def get_rule(self, component: Component) -> ComponentScoreRule:
+        """Ambil aturan skor untuk komponen (dibatasi aman ke [0, maks])."""
+        maks = float(component.maks)
+        custom = self.rules_by_component.get(component.nama)
+        if custom is not None:
+            return ComponentScoreRule(
+                skor_penuh=max(0.0, min(maks, float(custom.skor_penuh))),
+                skor_sebagian=max(0.0, min(maks, float(custom.skor_sebagian))),
+                skor_scan=max(0.0, min(maks, float(custom.skor_scan))),
+                skor_kosong=max(0.0, min(maks, float(custom.skor_kosong))),
+            )
+        return ComponentScoreRule(
+            skor_penuh=max(0.0, min(maks, maks * (float(self.default_skor_penuh) / 100.0))),
+            skor_sebagian=max(0.0, min(maks, maks * (float(self.default_skor_sebagian) / 100.0))),
+            skor_scan=max(0.0, min(maks, maks * (float(self.default_skor_scan) / 100.0))),
+            skor_kosong=max(0.0, min(maks, maks * (float(self.default_skor_kosong) / 100.0))),
+        )
 
 
 @dataclass
@@ -325,143 +361,159 @@ def analyze_submission_metrics(
     )
 
 
-def _eval_implementasi(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[float, str]:
+def _eval_tier_implementasi(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[str, str]:
     if m.code_file_count == 0:
-        return 0.0, "Tidak ada berkas kode."
+        if not cfg.wajib_berkas_kode and m.report_file_count > 0:
+            if m.report_image_count >= cfg.target_gambar:
+                return "penuh", f"Kode ditampilkan di tangkapan layar ({m.report_image_count} gambar pada laporan)."
+            return "scan" if m.report_is_scan else "sebagian", (
+                f"Tidak ada berkas kode terpisah; ditemukan {m.report_image_count} gambar pada laporan."
+            )
+        return "kosong", "Tidak ada berkas kode."
 
-    target_loc = max(1, int(cfg.target_loc))
-    loc_ratio = min(m.total_loc / target_loc, 1.0)
-    struct_ratio = min(len(m.oop_signals) / 4.0, 1.0)
+    issues: list[str] = []
+    if m.total_loc < cfg.target_loc:
+        issues.append(f"LOC {m.total_loc} < {cfg.target_loc}")
+    if m.missing_keywords:
+        issues.append(f"kata kunci kurang: {', '.join(m.missing_keywords)}")
+    if m.missing_required_files:
+        issues.append(f"berkas kurang: {', '.join(m.missing_required_files)}")
+    if m.compile_success is False:
+        issues.append("error kompilasi javac")
 
-    # Jika kata kunci wajib dikonfigurasi, hitung proporsi yang ditemukan.
-    total_kw = len(m.found_keywords) + len(m.missing_keywords)
-    if total_kw > 0:
-        kw_ratio = len(m.found_keywords) / total_kw
-        kw_desc = f"kata kunci {len(m.found_keywords)}/{total_kw}"
-    else:
-        kw_ratio = struct_ratio
-        kw_desc = f"struktur OOP {len(m.oop_signals)}/4"
-
-    # Kompilasi opsional (javac) hanya bila tersedia & aktif.
-    if m.compile_success is not None:
-        comp_score = 1.0 if m.compile_success else 0.0
-        ratio = 0.15 + (0.20 * loc_ratio) + (0.30 * kw_ratio) + (0.15 * struct_ratio) + (0.20 * comp_score)
-        comp_desc = "javac lulus" if m.compile_success else "javac error"
-    else:
-        ratio = 0.20 + (0.25 * loc_ratio) + (0.35 * kw_ratio) + (0.20 * struct_ratio)
-        comp_desc = "tanpa compile-check"
-
-    # Jika berkas wajib diatur dan ada yang hilang, beri penyesuaian proporsional maks 10%.
-    total_req_f = len(m.found_required_files) + len(m.missing_required_files)
-    file_desc = ""
-    if total_req_f > 0:
-        f_ratio = len(m.found_required_files) / total_req_f
-        ratio = ratio * (0.90 + 0.10 * f_ratio)
-        file_desc = f", berkas wajib {len(m.found_required_files)}/{total_req_f}"
-
-    ratio = max(0.0, min(1.0, ratio))
-    reason = f"{m.code_file_count} berkas kode, {m.total_loc} LOC, {kw_desc}, {comp_desc}{file_desc}."
-    return ratio, reason
+    if not issues:
+        return "penuh", f"{m.code_file_count} berkas kode, {m.total_loc} LOC, syarat terpenuhi."
+    return "sebagian", f"{m.code_file_count} berkas kode, {m.total_loc} LOC ({'; '.join(issues)})."
 
 
-def _eval_pendahuluan(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[float, str]:
+def _eval_tier_pendahuluan(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[str, str]:
     if m.report_file_count == 0:
-        return 0.0, "Tidak ada berkas laporan."
+        return "kosong", "Tidak ada berkas laporan."
     if m.report_is_scan:
-        return 0.35, "Laporan berupa PDF/gambar scan; teks tidak terbaca otomatis."
+        return "scan", "Laporan berupa PDF scan / gambar tanpa teks terbaca."
 
     has_intro = "pendahuluan" in m.detected_sections
     has_goal = "tujuan" in m.detected_sections
-    sec_score = (0.5 if has_intro else 0.0) + (0.5 if has_goal else 0.0)
-    min_words = max(40.0, cfg.target_report_words * 0.4)
-    depth_score = min(m.report_word_count / min_words, 1.0)
-    ratio = max(0.0, min(1.0, 0.25 + 0.50 * sec_score + 0.25 * depth_score))
-
-    found_lbl = []
-    if has_intro:
-        found_lbl.append("pendahuluan")
-    if has_goal:
-        found_lbl.append("tujuan")
-    sec_txt = ", ".join(found_lbl) if found_lbl else "bagian tidak terdeteksi"
-    return ratio, f"Laporan {m.report_word_count} kata ({sec_txt})."
+    if has_intro and has_goal:
+        return "penuh", "Bagian pendahuluan dan tujuan ditemukan."
+    if has_intro or has_goal:
+        found = "pendahuluan" if has_intro else "tujuan"
+        return "sebagian", f"Hanya bagian {found} yang terdeteksi."
+    return "sebagian", "Bagian pendahuluan/tujuan belum terdeteksi di teks laporan."
 
 
-def _eval_hasil(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[float, str]:
+def _eval_tier_hasil(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[str, str]:
     if m.report_file_count == 0:
         if m.code_file_count > 0:
-            return 0.20, "Ada kode, namun laporan dan tangkapan layar tidak ditemukan."
-        return 0.0, "Tidak ada berkas kode maupun laporan."
-
+            return "sebagian", "Ada berkas kode, tetapi laporan/screenshot tidak ditemukan."
+        return "kosong", "Tidak ada berkas laporan maupun tangkapan layar."
     if m.report_is_scan:
-        img_bonus = 0.35 if m.report_image_count > 0 else 0.20
-        return min(1.0, 0.25 + img_bonus), (
-            f"Laporan PDF scan ({m.report_image_count} gambar, {m.report_page_count} hal); cek visual disarankan."
-        )
+        if m.report_image_count >= cfg.target_gambar or m.report_page_count >= cfg.target_gambar:
+            return "scan", f"Laporan PDF scan ({m.report_page_count} hal, {m.report_image_count} gambar); cek visual disarankan."
+        return "scan", f"Laporan PDF scan ({m.report_image_count} gambar)."
 
     has_hasil = "hasil" in m.detected_sections
-    if m.report_image_count >= 2:
-        img_score = 1.0
-    elif m.report_image_count == 1:
-        img_score = 0.75
-    elif has_hasil:
-        img_score = 0.40
-    else:
-        img_score = 0.0
-
-    sec_score = 1.0 if has_hasil else 0.25
-    ratio = max(0.0, min(1.0, 0.25 + 0.45 * img_score + 0.30 * sec_score))
-    return ratio, (
-        f"{m.report_image_count} gambar/screenshot terdeteksi, "
-        + ("bagian hasil ditemukan." if has_hasil else "bagian hasil belum terdeteksi.")
-    )
+    if m.report_image_count >= cfg.target_gambar:
+        return "penuh", f"{m.report_image_count} gambar/screenshot terdeteksi (target {cfg.target_gambar})."
+    if m.report_image_count >= 1 or has_hasil:
+        return "sebagian", (
+            f"{m.report_image_count} gambar/screenshot terdeteksi (target {cfg.target_gambar})"
+            + (", bagian hasil ditemukan." if has_hasil else ", bagian hasil belum terdeteksi.")
+        )
+    return "sebagian", "Laporan ada, tetapi gambar/screenshot hasil belum terdeteksi."
 
 
-def _eval_analisis(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[float, str]:
+def _eval_tier_analisis(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[str, str]:
     if m.report_file_count == 0:
-        return 0.0, "Tidak ada berkas laporan."
+        return "kosong", "Tidak ada berkas laporan."
     if m.report_is_scan:
-        return 0.30, "Laporan berupa PDF scan; teks analisis tidak terbaca otomatis."
+        return "scan", "Laporan berupa PDF scan / gambar tanpa teks terbaca."
 
     has_analysis = "analisis" in m.detected_sections
-    depth_score = min(m.report_word_count / max(1, int(cfg.target_report_words)), 1.0)
-    mentions_class = any(cls in m.report_text_lower for cls in m.identifier_tokens if len(cls) >= 3)
-    relevance_score = 1.0 if (m.analysis_term_hits >= 5 or mentions_class) else (m.analysis_term_hits / 5.0)
-    sec_score = 1.0 if has_analysis else 0.0
-
-    ratio = max(0.0, min(1.0, 0.15 + 0.45 * sec_score + 0.30 * depth_score + 0.10 * relevance_score))
-    return ratio, (
-        f"{m.report_word_count} kata, "
-        + ("bagian analisis ditemukan" if has_analysis else "bagian analisis belum terdeteksi")
-        + f", {m.analysis_term_hits} istilah teknis."
-    )
+    enough_words = m.report_word_count >= cfg.target_report_words
+    if has_analysis and enough_words:
+        return "penuh", f"Bagian analisis ditemukan ({m.report_word_count} kata)."
+    missing_notes = []
+    if not has_analysis:
+        missing_notes.append("bagian analisis belum terdeteksi")
+    if not enough_words:
+        missing_notes.append(f"teks {m.report_word_count} kata < target {cfg.target_report_words}")
+    return "sebagian", f"Laporan ada ({'; '.join(missing_notes)})."
 
 
-def _eval_kesimpulan(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[float, str]:
+def _eval_tier_kesimpulan(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[str, str]:
     if m.report_file_count == 0:
-        return 0.0, "Tidak ada berkas laporan."
+        return "kosong", "Tidak ada berkas laporan."
     if m.report_is_scan:
-        return 0.30, "Laporan berupa PDF scan; teks kesimpulan tidak terbaca otomatis."
+        return "scan", "Laporan berupa PDF scan / gambar tanpa teks terbaca."
 
-    has_concl = "kesimpulan" in m.detected_sections
-    min_words = max(80.0, cfg.target_report_words * 0.6)
-    depth_score = min(m.report_word_count / min_words, 1.0)
-    ratio = max(0.0, min(1.0, 0.25 + (0.55 if has_concl else 0.0) + 0.20 * depth_score))
-    return ratio, (
-        "Bagian kesimpulan ditemukan." if has_concl else "Bagian kesimpulan belum terdeteksi."
-    )
+    if "kesimpulan" in m.detected_sections:
+        return "penuh", "Bagian kesimpulan ditemukan."
+    return "sebagian", "Bagian kesimpulan belum terdeteksi di teks laporan."
 
 
-def _eval_kelengkapan(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[float, str]:
-    code_ok = 1.0 if m.code_file_count > 0 else 0.0
-    rep_ok = 1.0 if m.report_file_count > 0 else 0.0
-    total_req = len(m.found_keywords) + len(m.missing_keywords) + len(m.found_required_files) + len(m.missing_required_files)
-    if total_req > 0:
-        found_req = len(m.found_keywords) + len(m.found_required_files)
-        req_ratio = found_req / total_req
+def _eval_tier_kelengkapan(m: SubmissionMetrics, cfg: AutoGradeConfig) -> tuple[str, str]:
+    if m.report_file_count == 0 and m.code_file_count == 0:
+        return "kosong", "Tidak ada berkas laporan maupun kode."
+    if m.report_file_count == 0:
+        return "sebagian", "Berkas laporan belum diunggah."
+    if m.report_is_scan:
+        return "scan", f"Laporan PDF scan ({m.report_page_count} hal); cek kerapian visual."
+
+    issues: list[str] = []
+    if cfg.wajib_berkas_kode and m.code_file_count == 0:
+        issues.append("berkas kode wajib belum ada")
+    if m.missing_required_files:
+        issues.append(f"berkas wajib kurang: {', '.join(m.missing_required_files)}")
+    if m.missing_keywords and (cfg.wajib_berkas_kode or m.code_file_count > 0):
+        issues.append(f"kata kunci kurang: {', '.join(m.missing_keywords)}")
+
+    sec_count = len(m.detected_sections)
+    if not issues and sec_count >= 3:
+        return "penuh", f"Laporan lengkap ({sec_count} bagian utama, {m.report_word_count} kata)."
+    if issues:
+        return "sebagian", f"Laporan ada ({'; '.join(issues)})."
+    return "sebagian", f"Laporan ada, baru {sec_count} bagian utama terdeteksi (minimal 3)."
+
+
+def evaluate_component_tier(
+    component: Component,
+    metrics: SubmissionMetrics,
+    config: AutoGradeConfig,
+) -> tuple[str, str, float, str]:
+    """Evaluasi satu komponen -> (kategori, tier, skor_poin, alasan).
+
+    tier bernilai: 'penuh' | 'sebagian' | 'scan' | 'kosong'.
+    """
+    category = classify_component(component.nama)
+    rule = config.get_rule(component)
+
+    if not metrics.has_submission:
+        return category, "kosong", round_score(rule.skor_kosong), "Tidak ada submission."
+
+    if category == "pendahuluan":
+        tier, reason = _eval_tier_pendahuluan(metrics, config)
+    elif category == "implementasi":
+        tier, reason = _eval_tier_implementasi(metrics, config)
+    elif category == "hasil":
+        tier, reason = _eval_tier_hasil(metrics, config)
+    elif category == "analisis":
+        tier, reason = _eval_tier_analisis(metrics, config)
+    elif category == "kesimpulan":
+        tier, reason = _eval_tier_kesimpulan(metrics, config)
+    elif category == "kelengkapan":
+        tier, reason = _eval_tier_kelengkapan(metrics, config)
     else:
-        req_ratio = 1.0 if (m.code_file_count > 0 and m.report_file_count > 0) else 0.5
-    ratio = max(0.0, min(1.0, 0.35 * code_ok + 0.35 * rep_ok + 0.30 * req_ratio))
-    return ratio, f"Kode: {'ada' if code_ok else 'tidak'}, Laporan: {'ada' if rep_ok else 'tidak'}."
+        tier, reason = _eval_tier_kelengkapan(metrics, config)
+
+    score_map = {
+        "penuh": rule.skor_penuh,
+        "sebagian": rule.skor_sebagian,
+        "scan": rule.skor_scan,
+        "kosong": rule.skor_kosong,
+    }
+    score_val = round_score(score_map.get(tier, rule.skor_kosong))
+    return category, tier, score_val, reason
 
 
 def evaluate_component_ratio(
@@ -469,30 +521,10 @@ def evaluate_component_ratio(
     metrics: SubmissionMetrics,
     config: AutoGradeConfig,
 ) -> tuple[str, float, str]:
-    """Evaluasi satu komponen rubrik -> (kategori, rasio 0..1, alasan)."""
-    category = classify_component(component.nama)
-    if not metrics.has_submission:
-        return category, 0.0, "Tidak ada submission."
-
-    if category == "pendahuluan":
-        ratio, reason = _eval_pendahuluan(metrics, config)
-    elif category == "implementasi":
-        ratio, reason = _eval_implementasi(metrics, config)
-    elif category == "hasil":
-        ratio, reason = _eval_hasil(metrics, config)
-    elif category == "analisis":
-        ratio, reason = _eval_analisis(metrics, config)
-    elif category == "kesimpulan":
-        ratio, reason = _eval_kesimpulan(metrics, config)
-    elif category == "kelengkapan":
-        ratio, reason = _eval_kelengkapan(metrics, config)
-    else:
-        impl_r, impl_msg = _eval_implementasi(metrics, config)
-        rep_r, rep_msg = _eval_kelengkapan(metrics, config)
-        ratio = max(0.0, min(1.0, 0.60 * impl_r + 0.40 * rep_r))
-        reason = f"{impl_msg} {rep_msg}".strip()
-
-    return category, round(ratio, 4), reason
+    """Wrapper kompatibilitas -> (kategori, rasio 0..1, alasan)."""
+    category, _tier, score_val, reason = evaluate_component_tier(component, metrics, config)
+    maks = float(component.maks) if float(component.maks) > 0 else 100.0
+    return category, round(score_val / maks, 4), reason
 
 
 def auto_grade_single(
@@ -523,15 +555,16 @@ def auto_grade_single(
     note_parts: list[str] = ["[Auto-Grader]"]
 
     for comp in comps:
-        category, ratio, reason = evaluate_component_ratio(comp, metrics, config)
-        score_val = round_score(ratio * float(comp.maks))
+        category, tier, score_val, reason = evaluate_component_tier(comp, metrics, config)
+        maks = float(comp.maks) if float(comp.maks) > 0 else 100.0
         nilai_komponen[comp.nama] = score_val
         rincian[comp.nama] = {
             "kategori": category,
-            "rasio": ratio,
+            "tier": tier,
+            "rasio": round(score_val / maks, 4),
             "alasan": reason,
         }
-        note_parts.append(f"{comp.nama}: {score_val:.2f}/{comp.maks:.0f} ({reason})")
+        note_parts.append(f"{comp.nama}: {score_val:.2f}/{comp.maks:.0f} [{tier}] ({reason})")
 
     # Hitung keterlambatan otomatis jika tenggat diisi pada rubrik.
     days_late = 0

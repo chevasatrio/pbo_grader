@@ -10,6 +10,7 @@ import streamlit as st
 
 from core.auto_grader import (
     AutoGradeConfig,
+    ComponentScoreRule,
     auto_grade_batch,
     auto_grade_single,
     parse_deadline_dt,
@@ -205,16 +206,16 @@ def _render_auto_grader_tab(
     scores_store: dict[str, dict[str, Any]],
     flagged_nims: set[str],
 ) -> None:
-    """Tab utama untuk menjalankan penilaian otomatis satu klik (statis & aman)."""
+    """Tab utama untuk penilaian otomatis laporan praktikum berbasis total skor tiap kriteria."""
     comps = rubric.get_components(selected_p)
     comp_errors = validate_components(comps, label=f"Praktikum {selected_p}")
     can_compute = len(comp_errors) == 0
 
     st.info(
-        "Auto-grader menilai seluruh submission **secara otomatis dan deterministik** "
-        "berdasarkan analisis statis berkas kode & laporan (jumlah baris kode, kata kunci wajib, "
-        "struktur OOP, bagian laporan, gambar/screenshot di PDF/DOCX, serta kompilasi sintaks `javac` "
-        "opsional). **Kode mahasiswa tidak pernah dijalankan.** Indikasi kemiripan tidak mengurangi nilai otomatis."
+        "Auto-grader menilai **laporan praktikum** secara otomatis berdasarkan tabel skor tiap kriteria "
+        "di bawah ini (deteksi bagian laporan, jumlah gambar/screenshot kode & output, dan kecukupan teks). "
+        "**Berkas kode terpisah tidak wajib** karena kode sudah ada di tangkapan layar laporan. "
+        "Kode mahasiswa tidak pernah dijalankan, dan kemiripan tidak mengurangi nilai otomatis."
     )
 
     if not active_subs:
@@ -229,59 +230,148 @@ def _render_auto_grader_tab(
             + "\n- ".join(comp_errors)
         )
 
+    # Muat aturan skor tersimpan per praktikum (atau isi default sesuai maks komponen).
+    saved_rules_raw: dict[str, dict[str, float]] = st.session_state.get(f"ag_rules_{p_key}") or {}
+    rule_rows = []
+    for c in comps:
+        maks = float(c.maks)
+        prev = saved_rules_raw.get(c.nama) or {}
+        rule_rows.append(
+            {
+                "Kriteria": c.nama,
+                "Bobot (%)": float(c.bobot),
+                "Maks": maks,
+                "Skor Penuh": min(maks, float(prev.get("skor_penuh", maks))),
+                "Skor Sebagian": min(maks, float(prev.get("skor_sebagian", round(maks * 0.65, 2)))),
+                "Skor PDF Scan": min(maks, float(prev.get("skor_scan", round(maks * 0.75, 2)))),
+                "Skor Kosong": min(maks, float(prev.get("skor_kosong", 0.0))),
+            }
+        )
+
+    st.subheader("Atur Skor Tiap Kriteria")
+    st.caption(
+        "Ubah angka langsung di tabel: **Skor Penuh** (bagian/syarat terpenuhi), "
+        "**Skor Sebagian** (laporan ada tapi kurang lengkap), **Skor PDF Scan** (laporan berupa gambar tanpa teks terbaca), "
+        "dan **Skor Kosong** (tidak ada laporan)."
+    )
+    edited_rules_df = st.data_editor(
+        pd.DataFrame(rule_rows),
+        hide_index=True,
+        width="stretch",
+        disabled=["Kriteria", "Bobot (%)", "Maks"],
+        column_config={
+            "Bobot (%)": st.column_config.NumberColumn("Bobot (%)", format="%.2f"),
+            "Maks": st.column_config.NumberColumn("Maks", format="%.2f"),
+            "Skor Penuh": st.column_config.NumberColumn("Skor Penuh", min_value=0.0, step=5.0, format="%.2f"),
+            "Skor Sebagian": st.column_config.NumberColumn("Skor Sebagian", min_value=0.0, step=5.0, format="%.2f"),
+            "Skor PDF Scan": st.column_config.NumberColumn("Skor PDF Scan", min_value=0.0, step=5.0, format="%.2f"),
+            "Skor Kosong": st.column_config.NumberColumn("Skor Kosong", min_value=0.0, step=5.0, format="%.2f"),
+        },
+        key=f"ag_rules_editor_{p_key}",
+    )
+
+    rules_dict: dict[str, ComponentScoreRule] = {}
+    serializable_rules: dict[str, dict[str, float]] = {}
+    for _, row in edited_rules_df.iterrows():
+        c_name = str(row["Kriteria"])
+        maks_val = float(row["Maks"])
+        r_obj = ComponentScoreRule(
+            skor_penuh=max(0.0, min(maks_val, float(row["Skor Penuh"]))),
+            skor_sebagian=max(0.0, min(maks_val, float(row["Skor Sebagian"]))),
+            skor_scan=max(0.0, min(maks_val, float(row["Skor PDF Scan"]))),
+            skor_kosong=max(0.0, min(maks_val, float(row["Skor Kosong"]))),
+        )
+        rules_dict[c_name] = r_obj
+        serializable_rules[c_name] = {
+            "skor_penuh": r_obj.skor_penuh,
+            "skor_sebagian": r_obj.skor_sebagian,
+            "skor_scan": r_obj.skor_scan,
+            "skor_kosong": r_obj.skor_kosong,
+        }
+    st.session_state[f"ag_rules_{p_key}"] = serializable_rules
+
+    # Pratinjau total skor berbobot untuk tiap kondisi.
+    if can_compute:
+        def _weighted_preview(attr: str) -> float:
+            total = 0.0
+            for c in comps:
+                maks = float(c.maks) if float(c.maks) > 0 else 100.0
+                val = getattr(rules_dict[c.nama], attr)
+                total += (val / maks) * float(c.bobot)
+            return round(total, 2)
+
+        pm1, pm2, pm3, pm4 = st.columns(4)
+        pm1.metric("Total jika Penuh", f"{_weighted_preview('skor_penuh'):.2f}")
+        pm2.metric("Total jika Sebagian", f"{_weighted_preview('skor_sebagian'):.2f}")
+        pm3.metric("Total jika PDF Scan", f"{_weighted_preview('skor_scan'):.2f}")
+        pm4.metric("Total jika Kosong", f"{_weighted_preview('skor_kosong'):.2f}")
+
+    c_img, c_words = st.columns(2)
+    target_gambar = c_img.number_input(
+        "Minimal gambar / screenshot untuk skor penuh (Hasil)",
+        min_value=1,
+        max_value=30,
+        value=2,
+        step=1,
+        key=f"ag_gambar_{p_key}",
+    )
+    target_words = c_words.number_input(
+        "Minimal kata laporan untuk skor penuh (Analisis)",
+        min_value=20,
+        max_value=5000,
+        value=150,
+        step=25,
+        key=f"ag_words_{p_key}",
+    )
+
     default_kw = ", ".join(rubric.kata_kunci_wajib.get(p_key) or [])
     javac_ready = is_javac_available()
-
-    with st.expander("Pengaturan Kriteria Auto-Grader", expanded=True):
-        c1, c2 = st.columns(2)
-        target_loc = c1.number_input(
-            "Target baris kode (LOC) untuk skor LOC penuh",
+    with st.expander("Opsi tambahan (bila praktikum juga mengumpulkan berkas kode)", expanded=False):
+        wajib_kode = st.checkbox(
+            "Wajib ada berkas kode terpisah (.java / .jsp / .html / .sql)",
+            value=False,
+            help="Biarkan tidak dicentang bila kode sudah tercantum sebagai screenshot di laporan.",
+            key=f"ag_wajib_kode_{p_key}",
+        )
+        target_loc = st.number_input(
+            "Minimal baris kode (LOC) bila ada komponen kode",
             min_value=5,
             max_value=2000,
             value=40,
             step=5,
             key=f"ag_loc_{p_key}",
         )
-        target_words = c2.number_input(
-            "Target jumlah kata laporan untuk skor penuh",
-            min_value=30,
-            max_value=5000,
-            value=250,
-            step=25,
-            key=f"ag_words_{p_key}",
-        )
-
         kw_input = st.text_input(
-            "Kata kunci kode wajib (pisahkan dengan koma)",
+            "Kata kunci kode wajib (opsional, pisahkan dengan koma)",
             value=default_kw,
-            help="Contoh untuk Praktikum 10: try, catch, Scanner",
+            help="Hanya dicek bila ada berkas kode terpisah atau opsi wajib kode aktif.",
             key=f"ag_kw_{p_key}",
         )
         req_files_input = st.text_input(
             "Nama berkas wajib (opsional, pisahkan dengan koma)",
             value="",
-            help="Contoh: Main.java, laporan.pdf",
+            help="Contoh: laporan.pdf",
             key=f"ag_files_{p_key}",
         )
-
-        o1, o2, o3 = st.columns(3)
-        use_javac = o1.checkbox(
+        use_javac = st.checkbox(
             "Cek kompilasi sintaks Java (javac)"
             + ("" if javac_ready else " — javac tidak tersedia"),
             value=False,
             disabled=not javac_ready,
             key=f"ag_javac_{p_key}",
         )
-        grade_missing = o2.checkbox(
-            "Beri skor 0 untuk yang tidak mengumpulkan",
-            value=(rubric.tanpa_submission == "nol"),
-            key=f"ag_missing_{p_key}",
-        )
-        overwrite = o3.checkbox(
-            "Timpa nilai yang sudah ada",
-            value=False,
-            key=f"ag_overwrite_{p_key}",
-        )
+
+    o1, o2 = st.columns(2)
+    grade_missing = o1.checkbox(
+        "Beri skor 0 untuk yang tidak mengumpulkan",
+        value=(rubric.tanpa_submission == "nol"),
+        key=f"ag_missing_{p_key}",
+    )
+    overwrite = o2.checkbox(
+        "Timpa nilai yang sudah ada",
+        value=False,
+        key=f"ag_overwrite_{p_key}",
+    )
 
     existing_count = sum(
         1 for s in roster if isinstance((scores_store.get(str(s.get("nim", ""))) or {}).get(p_key), dict)
@@ -314,11 +404,14 @@ def _render_auto_grader_tab(
         cfg = AutoGradeConfig(
             target_loc=int(target_loc),
             target_report_words=int(target_words),
+            target_gambar=int(target_gambar),
+            wajib_berkas_kode=bool(wajib_kode),
             use_javac=bool(use_javac),
             grade_missing_as_zero=bool(grade_missing),
             overwrite_existing=bool(overwrite),
             required_keywords=parsed_kw,
             required_files=parsed_files,
+            rules_by_component=rules_dict,
         )
         prog = st.progress(0.0, text="Menilai submission secara otomatis...")
         summary = auto_grade_batch(
@@ -348,7 +441,7 @@ def _render_auto_grader_tab(
                 + ". Disarankan meninjau ulang secara visual."
             )
 
-    # Tabel hasil nilai otomatis beserta alasan ringkas.
+    # Tabel hasil nilai otomatis beserta ringkasan laporan.
     result_rows = []
     for s in roster:
         nim = str(s.get("nim", ""))
@@ -364,9 +457,8 @@ def _render_auto_grader_tab(
             "Skor Praktikum": round(float(rec.get("skor_praktikum", 0.0)), 2),
             "Denda (%)": round(float(rec.get("denda_persen", 0.0)), 2),
             "Skor Akhir": round(float(rec.get("skor_akhir", 0.0)), 2),
-            "LOC": metrik.get("total_loc", "-"),
+            "Gambar": metrik.get("report_image_count", "-"),
             "Kata Laporan": metrik.get("report_word_count", "-"),
-            "Gambar Laporan": metrik.get("report_image_count", "-"),
         }
         result_rows.append(row)
 
@@ -375,7 +467,7 @@ def _render_auto_grader_tab(
     if not result_rows:
         st.info(
             "Belum ada nilai yang digenerate untuk praktikum ini. "
-            "Klik tombol **Generate Nilai Otomatis** di atas untuk mulai menilai."
+            "Atur skor tiap kriteria lalu klik **Generate Nilai Otomatis** di atas."
         )
         return
 
@@ -403,8 +495,8 @@ def _render_auto_grader_tab(
             for comp_name, info in rincian.items():
                 detail_rows.append(
                     {
-                        "Komponen": comp_name,
-                        "Evaluator": info.get("kategori", "-"),
+                        "Kriteria": comp_name,
+                        "Kategori Skor": info.get("tier", "-"),
                         "Skor": f"{float((rec.get('nilai_komponen') or {}).get(comp_name, 0.0)):.2f}",
                         "Alasan": info.get("alasan", ""),
                     }
@@ -627,9 +719,21 @@ def render_grading_page() -> None:
                     width="stretch",
                     key=f"ag_one_{p_key}_{selected_nim}",
                 ):
+                    saved_rules = st.session_state.get(f"ag_rules_{p_key}") or {}
+                    rules_one = {
+                        c_name: ComponentScoreRule(
+                            skor_penuh=float(r.get("skor_penuh", 100.0)),
+                            skor_sebagian=float(r.get("skor_sebagian", 65.0)),
+                            skor_scan=float(r.get("skor_scan", 75.0)),
+                            skor_kosong=float(r.get("skor_kosong", 0.0)),
+                        )
+                        for c_name, r in saved_rules.items()
+                    }
                     cfg_one = AutoGradeConfig(
                         target_loc=int(st.session_state.get(f"ag_loc_{p_key}", 40)),
-                        target_report_words=int(st.session_state.get(f"ag_words_{p_key}", 250)),
+                        target_report_words=int(st.session_state.get(f"ag_words_{p_key}", 150)),
+                        target_gambar=int(st.session_state.get(f"ag_gambar_{p_key}", 2)),
+                        wajib_berkas_kode=bool(st.session_state.get(f"ag_wajib_kode_{p_key}", False)),
                         use_javac=bool(st.session_state.get(f"ag_javac_{p_key}", False)),
                         grade_missing_as_zero=False,
                         overwrite_existing=True,
@@ -643,6 +747,7 @@ def render_grading_page() -> None:
                             ).split(",")
                             if k.strip()
                         ],
+                        rules_by_component=rules_one,
                     )
                     res_one = auto_grade_single(
                         nim=selected_nim,

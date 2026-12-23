@@ -10,6 +10,7 @@ from docx import Document
 
 from core.auto_grader import (
     AutoGradeConfig,
+    ComponentScoreRule,
     auto_grade_batch,
     auto_grade_single,
     classify_component,
@@ -71,6 +72,50 @@ def test_classify_component_categories() -> None:
     assert classify_component("Kriteria Tambahan") == "umum"
 
 
+def test_default_rubric_report_only_without_implementasi_kode(tmp_path: Path) -> None:
+    rubric = default_rubric()
+    comp_names = [c.nama for c in rubric.komponen_default]
+    assert "Implementasi kode" not in comp_names
+    assert sum(c.bobot for c in rubric.komponen_default) == 100.0
+
+    # Mahasiswa hanya mengumpulkan laporan DOCX berisi screenshot kode & output (tanpa .java).
+    docx_full = tmp_path / "laporan_saja.docx"
+    _make_full_docx(docx_full, with_images=2)
+    sub_report_only = {
+        "files": [
+            {"rel_path": "laporan_saja.docx", "abs_path": str(docx_full), "ext": ".docx", "kind": "report"},
+        ],
+        "latest_timestamp": None,
+    }
+    cfg = AutoGradeConfig(target_report_words=80, target_gambar=2)
+    res = auto_grade_single("900000000001", sub_report_only, rubric, 10, cfg)
+    assert not res.skipped and res.record is not None
+    assert res.record["skor_akhir"] == 100.0
+
+
+def test_custom_per_component_score_rules(tmp_path: Path) -> None:
+    rubric = default_rubric()
+    docx_full = tmp_path / "laporan.docx"
+    _make_full_docx(docx_full, with_images=1)  # hanya 1 gambar -> Hasil jadi 'sebagian'
+    sub = {
+        "files": [{"rel_path": "laporan.docx", "abs_path": str(docx_full), "ext": ".docx", "kind": "report"}],
+        "latest_timestamp": None,
+    }
+    cfg = AutoGradeConfig(
+        target_report_words=80,
+        target_gambar=2,
+        rules_by_component={
+            "Hasil dan tangkapan layar": ComponentScoreRule(
+                skor_penuh=100.0, skor_sebagian=60.0, skor_scan=70.0, skor_kosong=0.0
+            ),
+        },
+    )
+    res = auto_grade_single("900000000001", sub, rubric, 10, cfg)
+    assert res.record is not None
+    assert res.record["nilai_komponen"]["Hasil dan tangkapan layar"] == 60.0
+    assert res.record["rincian_otomatis"]["Hasil dan tangkapan layar"]["tier"] == "sebagian"
+
+
 def test_complete_submission_scores_higher_than_code_only_and_incomplete(tmp_path: Path) -> None:
     rubric = default_rubric()
     cfg = AutoGradeConfig(
@@ -121,7 +166,7 @@ def test_complete_submission_scores_higher_than_code_only_and_incomplete(tmp_pat
     s_short = res_short.record["skor_akhir"]
 
     assert s_full >= 85.0
-    assert s_full > s_code > s_short
+    assert s_full > s_code >= s_short
     assert res_full.record["sumber"] == "otomatis"
     assert res_full.record["metrik_submission"]["report_image_count"] == 2
     assert set(res_full.record["metrik_submission"]["found_keywords"]) == {"try", "catch", "Scanner"}
